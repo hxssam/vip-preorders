@@ -11,12 +11,12 @@
    • Страница (index.html) — сначала сеть (до 4 с), иначе копия с устройства.
    • Файлы приложения с ?v=… — из кэша (версия в адресе меняется при обновлении).
    • Библиотека Firebase и шрифты — из кэша, обновляются фоном.
-   • Запросы к базе и входу (firestore.googleapis.com и т.п.) НЕ перехватываются.
+   • Запросы к базе и входу (firestore.googleapis.com, а на своём сервере — /api/) НЕ перехватываются.
    Номер версии ниже меняйте вместе с version.json (его проверяет автотест).
 ------------------------------------------------------------------ */
 'use strict';
 
-const VERSION = '2026-11-27c';
+const VERSION = '2026-12-04a';
 const SHELL = 'vip-shell-' + VERSION;      /* файлы приложения: меняются с каждой версией */
 const EXT = 'vip-ext-v1';                  /* Firebase SDK и шрифты: живут между версиями */
 const NAV_TIMEOUT = 4000;
@@ -107,6 +107,7 @@ self.addEventListener('fetch', event => {
 
   /* ---- свой сайт ---- */
   if (url.origin === self.location.origin) {
+    if (url.pathname.indexOf('/api/') >= 0) return;                      /* свой сервер: вход, данные, живая связь — только напрямую */
     const file = url.pathname.split('/').pop();
     if (file === 'sw.js' || file === 'version.json' || file === 'net-check.html') return;     /* всегда напрямую */
     if (req.mode === 'navigate') {

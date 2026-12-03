@@ -25,6 +25,7 @@
     check: '<path d="M20 6L9 17l-5-5"/>',
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>',
     user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
     back: '<path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/>',
     clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
@@ -81,7 +82,7 @@
   const lsDel = k => { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } };
   const clone = o => JSON.parse(JSON.stringify(o));
 
-  const APP_VERSION = '2026-11-27c';   /* держать в одном значении с version.json */
+  const APP_VERSION = '2026-12-04a';   /* держать в одном значении с version.json */
   const BUILD_DATE = '2026-11-25';     /* часы устройства «раньше» этой даты считаются неверными */
   const AUTO_DEFAULT = 3;              /* автоудаление: дней после даты заказа */
 
@@ -95,7 +96,7 @@
     draft: null, dirty: false, lastHash: '',
     f: { q: '', range: 'all', status: '', limit: 24 },
     mCat: 'all', mQ: '',
-    pCat: 'all', pQ: '', pServe: '', pTimes: {}, pLink: {},
+    pCat: 'all', pQ: '', pTimes: {},
     deferred: false
   };
 
@@ -135,19 +136,45 @@
     const t = typeTime(raw);
     if (!t) return { v: '' };
     let h, m;
+    if (t.length === 1) return { v: '', bad: true };   /* «8» — это 08:00 или 20:00? не гадаем: просим ввести полностью */
     if (t.length <= 2) { h = +t; m = 0; }
     else { h = +t.slice(0, 2); const ms = t.slice(3); m = ms.length === 1 ? (+ms <= 5 ? +ms * 10 : +ms) : +ms; }
     if (h > 23 || m > 59) return { v: '', bad: true };
     return { v: String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') };
   }
+  const TIME_ERR = 'Введите время полностью, например 19:30 (от 00:00 до 23:59)';
   const serveOf = l => normServe(l && l.serve != null ? l.serve : (l ? l.course : ''));
   const serveMin = l => { const t = serveOf(l); return t ? (+t.slice(0, 2)) * 60 + (+t.slice(3)) : 99999; };
   const plural = (n, a, b, c) => (n % 10 === 1 && n % 100 !== 11) ? a : ([2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100)) ? b : c;
   const posWord = n => plural(n, 'позиция', 'позиции', 'позиций');
   /* позиции с названием, но без времени подачи */
   const noTimeLines = lines => (lines || []).filter(l => String(l.name || '').trim() && !serveOf(l));
+  /* Порядок в бланке: 1) время подачи (раньше — выше); 2) при одинаковом времени — по меню: категории друг за другом
+     (холодные закуски, салаты, горячее…), внутри категории — как в меню; 3) остальное — в порядке ввода.
+     Место блюда в меню запоминается в самой строке заказа (mr), поэтому у официантов, у которых меню нет, бланк тот же. */
+  const NO_RANK = 99999;
+  const nameKey = v => String(v == null ? '' : v).trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
+  function menuRanks() {
+    const byId = {}, byName = {};
+    menuSorted().forEach((m, i) => { byId[m.id] = i; const k = nameKey(m.name); if (k && byName[k] == null) byName[k] = i; });
+    return { byId, byName };
+  }
+  function liveRank(l, mr) {
+    if (l.mid && mr.byId[l.mid] != null) return mr.byId[l.mid];
+    const k = nameKey(l.name);
+    return k && mr.byName[k] != null ? mr.byName[k] : null;
+  }
+  const savedRank = l => (l && l.mr != null && l.mr !== '' && isFinite(+l.mr) && +l.mr >= 0 ? +l.mr : null);
+  /* preferSaved: бланк показываем так, как он был сохранён; при сохранении берём свежий порядок меню */
+  function lineRank(l, mr, preferSaved) {
+    const a = savedRank(l), b = liveRank(l, mr);
+    const r = preferSaved ? (a != null ? a : b) : (b != null ? b : a);
+    return r == null ? NO_RANK : r;
+  }
   function sortedLines(lines) {
-    return lines.map((l, i) => ({ l, i })).sort((a, b) => (serveMin(a.l) - serveMin(b.l)) || (a.i - b.i)).map(x => x.l);
+    const mr = menuRanks();
+    return lines.map((l, i) => ({ l, i, t: serveMin(l), r: lineRank(l, mr, true) }))
+      .sort((a, b) => (a.t - b.t) || (a.r - b.r) || (a.i - b.i)).map(x => x.l);
   }
   function normOrder(o) {
     return Object.assign({ no: 0, date: '', time: '', name: '', phone: '', table: '', guests: '', prepay: 0, notes: '', status: 'new', accepted: '', acceptedBy: '' },
@@ -531,13 +558,16 @@
   }
 
   /* =========================== мелкие компоненты ======================= */
-  function toast(msg, kind) {
+  function dismissToast(el) { el.classList.remove('in'); setTimeout(() => el.remove(), 320); }
+  function clearErrToasts() { $$('#toasts .toast.err').forEach(dismissToast); }   /* устаревшие ошибки не висят после успешного действия */
+  function toast(msg, kind, ms) {
+    if (kind === 'ok') clearErrToasts();
     const el = document.createElement('div');
     el.className = 'toast ' + (kind || '');
     el.textContent = msg;
     $('#toasts').appendChild(el);
     requestAnimationFrame(() => el.classList.add('in'));
-    setTimeout(() => { el.classList.remove('in'); setTimeout(() => el.remove(), 320); }, kind === 'err' ? 6000 : 2400);
+    setTimeout(() => dismissToast(el), ms || (kind === 'err' ? 6000 : 2400));
   }
   function openModal(html, cls) {
     closeModal();
@@ -806,7 +836,7 @@
     const n = normOrder(o);
     return Object.assign({}, n, {
       id: o.id, guests: String(n.guests == null ? '' : n.guests), prepay: num(n.prepay) ? String(num(n.prepay)) : '',
-      lines: uniqueIds(n.lines.map(l => ({ id: l.id || '', serve: serveOf(l), name: l.name || '', qty: num(l.qty) || 1, price: num(l.price), note: l.note || '', mid: l.mid || '' })))
+      lines: uniqueIds(n.lines.map(l => ({ id: l.id || '', serve: serveOf(l), name: l.name || '', qty: num(l.qty) || 1, price: num(l.price), note: l.note || '', mid: l.mid || '', mr: savedRank(l) })))
     });
   }
   function loadDraft() {
@@ -853,7 +883,7 @@
 
       '<div class="card"><div class="card-h"><h2>Позиции заказа</h2><div class="head-actions">' +
       '<button type="button" class="btn sm warn" id="noTime" hidden></button>' +
-      '<button type="button" class="btn sm" id="sortTime" title="Расставить позиции по времени подачи">' + ic('clock') + 'По времени</button>' +
+      '<button type="button" class="btn sm" id="sortTime" title="Расставить как в бланке: по времени подачи, затем по меню (салаты вместе, горячее вместе…)">' + ic('clock') + 'Упорядочить</button>' +
       '<button type="button" class="btn sm" id="addCustom">' + ic('plus') + 'Своя позиция</button>' +
       '<button type="button" class="btn sm primary only-drawer" data-open-picker>' + ic('book') + 'Из меню</button></div></div>' +
       '<div id="lines"></div>' +
@@ -882,10 +912,7 @@
       '<aside class="picker" id="picker" aria-label="Меню ресторана">' +
       '<div class="picker-h"><h2>Меню</h2><button type="button" class="icon-btn only-drawer" id="closePicker" aria-label="Закрыть">' + ic('x') + '</button></div>' +
       '<label class="search">' + ic('search') + '<input id="pQ" type="search" placeholder="Найти блюдо…" autocomplete="off"></label>' +
-      '<div class="serve-pick"><label for="pServe">Время подачи<br>новых позиций</label>' +
-      '<input id="pServe" class="tm-in" type="text" inputmode="numeric" autocomplete="off" maxlength="5" placeholder="ЧЧ:ММ" value="' + esc(S.pServe) + '" aria-label="Время подачи для новых позиций">' +
-      '<button type="button" class="icon-btn" id="pServeClr" aria-label="Сбросить время подачи" title="Без времени">' + ic('x') + '</button>' +
-      '<button type="button" class="btn sm serve-all" id="pServeAll" hidden>Проставить всем позициям без времени</button></div>' +
+      '<p class="pick-hint">Впишите время подачи у блюда и нажмите <b>+</b></p>' +
       '<div class="chips scroll" id="pCats"></div>' +
       '<div class="pitems" id="pItems"></div></aside>' +
       '</div></section><div class="picker-scrim" id="pScrim" hidden></div>';
@@ -903,7 +930,7 @@
     } else {
       d = loadDraft() || newDraft();
     }
-    S.draft = d; S.dirty = false; S.pCat = 'all'; S.pQ = ''; S.pServe = ''; S.pTimes = {}; S.pLink = {};
+    S.draft = d; S.dirty = false; S.pCat = 'all'; S.pQ = ''; S.pTimes = {};
     viewEl.innerHTML = editorHTML(d, isNew);
     bindEditor();
     renderLines();
@@ -955,6 +982,15 @@
   function sortLines() {
     S.draft.lines = sortedLines(S.draft.lines);
   }
+  /* порядок строк как в бланке; вызывается, когда вы закончили выбирать блюда (клавиатура и ввод не прерываются) */
+  function resortLines() {
+    if (!S.draft || !$('#lines')) return;
+    const a = document.activeElement;
+    if (a && a.closest && a.closest('#lines')) return;
+    const before = S.draft.lines.map(l => l.id).join();
+    sortLines();
+    if (S.draft.lines.map(l => l.id).join() !== before) { renderLines(); markDirty(); }
+  }
   function updateTotals() {
     const d = S.draft;
     if (!d) return;
@@ -992,7 +1028,13 @@
     inp.scrollIntoView({ block: 'center', behavior: 'smooth' });
     setTimeout(() => inp.focus({ preventScroll: true }), 250);
   }
-  const lineIndex = el => { const row = el.closest('.line'); return row ? +row.dataset.i : -1; };
+  /* строка черновика по id её DOM-строки (не по номеру: после удаления/перестановки номера сдвигаются,
+     а «хвост» события от убранной строки не должен попасть в соседнюю) */
+  const draftLine = el => {
+    const row = el && el.closest && el.closest('.line');
+    const id = row && row.dataset.lid;
+    return id && S.draft ? (S.draft.lines.find(l => l.id === id) || null) : null;
+  };
 
   /* общий обработчик полей .tm-in внутри контейнера: набор, выход из поля, выделение при входе */
   function bindTimeInputs(box, onValue) {
@@ -1027,31 +1069,22 @@
     const r = finishTime(t.value);
     if (!r.bad) t.value = r.v;   /* неверное время не стираем — оно подсвечено красным, чтобы его исправили */
     t.classList.toggle('err', !!r.bad);
-    if (r.bad) toast('Время должно быть от 00:00 до 23:59', 'err');
+    if (r.bad) toast(TIME_ERR, 'err');
     onValue(t, r.v);
   }
   /* время в строке заказа */
   function onLineTime(t, v) {
-    const row = t.closest('.line');
-    const L = row && S.draft && (S.draft.lines.find(l => l.id === row.dataset.lid) || S.draft.lines[+row.dataset.i]);   /* по id: порядок строк мог измениться */
+    const L = draftLine(t);   /* строго по id: убранная строка не должна переписать соседнюю */
     if (!L || serveOf(L) === v) return;
     L.serve = v; markDirty();
-    Object.keys(S.pLink).forEach(k => { if (S.pLink[k] === L.id) delete S.pLink[k]; });   /* ручная правка закрывает связь с меню */
     updatePickBadges();   /* внутри — syncNoTime */
   }
-  /* время в строке меню / общее время для новых позиций */
+  /* время в строке меню: запоминается для этого блюда и подставляется при добавлении */
   function onPickTime(t, v) {
-    if (t.id === 'pServe') {
-      S.pServe = v;
-      $$('#pItems .pi-time').forEach(i => { i.placeholder = v || 'ЧЧ:ММ'; });
-      refreshServeAll();
-      return;
-    }
     const row = t.closest('.pitem');
     if (!row) return;
     const mid = row.dataset.id;
     if (v) S.pTimes[mid] = v; else delete S.pTimes[mid];
-    applyLinkedTime(mid, v);
   }
   /* недописанное время (клавиатура открыта) фиксируется, прежде чем список будет перерисован */
   function flushTime(box) {
@@ -1090,33 +1123,8 @@
         else if (n) n.remove();
       });
     }
-    refreshServeAll();
     syncNoTime();
   }
-  function refreshServeAll() {
-    const b = $('#pServeAll');
-    if (!b) return;
-    const blank = S.draft ? S.draft.lines.filter(l => !serveOf(l)).length : 0;
-    b.hidden = !(S.pServe && blank);
-    if (!b.hidden) b.textContent = 'Проставить ' + S.pServe + ' всем без времени (' + blank + ')';
-  }
-  function applyLinkedTime(mid, v) {
-    const id = S.pLink[mid];
-    if (!id || !S.draft) return;
-    const idx = S.draft.lines.findIndex(l => l.id === id);
-    if (idx < 0) { delete S.pLink[mid]; return; }
-    const L = S.draft.lines[idx];
-    if (serveOf(L) === v) return;
-    L.serve = v; markDirty();
-    const box = $('#lines'), row = box && box.children[idx];
-    if (row && row.dataset.i === String(idx)) {
-      const inp = $('[data-f="serve"]', row);
-      if (inp) { inp.value = v; inp.classList.remove('err'); }
-      row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash');
-    }
-    updatePickBadges();
-  }
-
   function bindEditor() {
     const form = $('#edForm');
     form.addEventListener('submit', e => e.preventDefault());
@@ -1135,35 +1143,36 @@
     lines.addEventListener('input', e => {
       const t = e.target, f = t.dataset.f;
       if (!f || !S.draft) return;
-      const idx = lineIndex(t);
-      if (idx < 0) return;
-      const L = S.draft.lines[idx];
+      const L = draftLine(t);
+      if (!L) return;
       if (f === 'serve') return;   /* время обрабатывается отдельно (маска ЧЧ:ММ) */
       L[f] = t.value;
       markDirty();
+      if (f === 'name') syncNoTime();   /* счётчик «Без времени» учитывает только строки с названием */
       if (f === 'qty' || f === 'price') { refreshLineSum(t.closest('.line'), L); updateTotals(); if (f === 'qty') updatePickBadges(); }
     });
     lines.addEventListener('change', e => {
       const t = e.target, f = t.dataset.f;
       if (!f || !S.draft) return;
-      const idx = lineIndex(t);
-      if (idx < 0) return;
-      const L = S.draft.lines[idx];
+      const L = draftLine(t);
+      if (!L) return;
       if (f === 'serve') return;
       if (f === 'qty' && !(num(t.value) > 0)) {
         L.qty = 1; t.value = '1'; refreshLineSum(t.closest('.line'), L); updateTotals(); updatePickBadges();
       }
     });
-    /* время подачи: маска ЧЧ:ММ, строки НЕ прыгают — порядок меняет только кнопка «По времени» и сохранение */
+    /* время подачи: маска ЧЧ:ММ, строки НЕ прыгают — порядок меняет только кнопка «Упорядочить» и сохранение */
     bindTimeInputs(lines, onLineTime);
     lines.addEventListener('click', e => {
       const b = e.target.closest('button');
       if (!b || !S.draft) return;
-      const idx = lineIndex(b);
-      if (idx < 0) return;
-      const L = S.draft.lines[idx];
+      const L = draftLine(b);
+      if (!L) return;
       if (b.hasAttribute('data-del')) {
-        S.draft.lines.splice(idx, 1);
+        const ae = document.activeElement;
+        if (ae && ae.closest && ae.closest('#lines')) { try { ae.blur(); } catch (x) { /* ignore */ } }   /* дописанное время уйдёт в свою строку до удаления */
+        const idx = S.draft.lines.indexOf(L);
+        if (idx >= 0) S.draft.lines.splice(idx, 1);
         renderLines(); updateTotals(); updatePickBadges(); markDirty();   /* updatePickBadges → syncNoTime */
       } else if (b.dataset.step) {
         L.qty = Math.max(1, round2(num(L.qty) + num(b.dataset.step)));
@@ -1174,7 +1183,7 @@
     });
 
     $('#addCustom').onclick = () => {
-      const L = { id: uid(), serve: S.pServe, name: '', qty: 1, price: '', note: '', mid: '' };
+      const L = { id: uid(), serve: '', name: '', qty: 1, price: '', note: '', mid: '' };
       S.draft.lines.push(L);
       appendLineRow(L); updateTotals(); updatePickBadges(); markDirty();
       const inp = $('.line[data-i="' + (S.draft.lines.length - 1) + '"] [data-f="name"]');
@@ -1209,34 +1218,23 @@
 
     /* меню справа */
     $$('[data-open-picker]').forEach(b => { b.onclick = openPicker; });
-    $('#closePicker').onclick = closePicker;
-    $('#pScrim').onclick = closePicker;
+    const closeAndSort = () => { closePicker(); resortLines(); };
+    $('#closePicker').onclick = closeAndSort;
+    $('#pScrim').onclick = closeAndSort;
     let qTimer = 0;
     $('#pQ').addEventListener('input', e => { S.pQ = e.target.value; clearTimeout(qTimer); qTimer = setTimeout(renderPickerItems, 70); });
     bindTimeInputs($('#picker'), onPickTime);
-    /* закончили ввод времени в строке меню — связь с уже добавленной позицией закрывается */
     $('#picker').addEventListener('focusout', e => {
       const t = e.target;
       if (!t.classList || !t.classList.contains('pi-time')) return;
-      const row = t.closest('.pitem');
-      if (row) delete S.pLink[row.dataset.id];
       if (S.pickStale) setTimeout(() => { if (S.pickStale) renderPickerItems(); }, 450);
     });
-    $('#pServeAll').onclick = () => {
-      if (!S.pServe) return;
-      let n = 0;
-      S.draft.lines.forEach(l => { if (!serveOf(l)) { l.serve = S.pServe; n++; } });
-      if (!n) return;
-      markDirty(); renderLines(); updatePickBadges();
-      toast('Время ' + S.pServe + ' проставлено: ' + n, 'ok');
-    };
-    $('#pServeClr').onclick = () => { S.pServe = ''; $('#pServe').value = ''; $('#pServe').classList.remove('err'); $$('#pItems .pi-time').forEach(i => { i.placeholder = 'ЧЧ:ММ'; }); };
     $('#sortTime').onclick = () => {
       const before = S.draft.lines.map(l => l.id).join();
       sortLines();
       const moved = S.draft.lines.map(l => l.id).join() !== before;
       if (moved) { renderLines(); markDirty(); }
-      toast(moved ? 'Позиции расставлены по времени подачи' : 'Уже расставлено по времени', 'ok');
+      toast(moved ? 'Расставлено: по времени подачи, затем по меню' : 'Уже расставлено', 'ok');
     };
     $('#pCats').addEventListener('click', e => {
       const b = e.target.closest('[data-c]');
@@ -1284,7 +1282,7 @@
       const off = i.active === false;
       html += '<div class="pitem' + (off ? ' off' : '') + '" data-id="' + esc(i.id) + '">' +
         '<button type="button" class="pi-main"><b>' + esc(i.name) + '</b><small>' + esc(i.weight || '') + (off ? ' <span class="pi-stop">· стоп</span>' : '') + '</small>' + (by[i.id] ? '<span class="pi-in' + (by[i.id].t[''] ? ' nt' : '') + '">в заказе: ' + esc(by[i.id].txt) + '</span>' : '') + '</button>' +
-        '<input class="tm-in pi-time" type="text" inputmode="numeric" autocomplete="off" maxlength="5" placeholder="' + esc(S.pServe || 'ЧЧ:ММ') + '" value="' + esc(S.pTimes[i.id] || '') + '" aria-label="Время подачи: ' + esc(i.name) + '">' +
+        '<input class="tm-in pi-time" type="text" inputmode="numeric" autocomplete="off" maxlength="5" placeholder="ЧЧ:ММ" value="' + esc(S.pTimes[i.id] || '') + '" aria-label="Время подачи: ' + esc(i.name) + '">' +
         '<span class="pi-price">' + esc(money(i.price)) + '</span><button type="button" class="pi-add" aria-label="Добавить в заказ">' + ic('plus') + '</button>' +
         (by[i.id] && by[i.id].qty > 0 ? '<i class="pi-badge">×' + esc(fmt(by[i.id].qty)) + '</i>' : '') + '</div>';
     });
@@ -1292,6 +1290,14 @@
     box.scrollTop = keep;
   }
 
+  /* блюдо нельзя добавить без времени: поле подсвечивается и ждёт ввода (никаких «общих» или скрытых времён) */
+  function needTime(ti, name) {
+    if (ti) {
+      ti.classList.add('err'); ti.classList.remove('shake'); void ti.offsetWidth; ti.classList.add('shake');
+      try { ti.focus(); ti.select(); } catch (e) { /* ignore */ }
+    }
+    toast('Сначала впишите время подачи' + (name ? ' — «' + name + '»' : ''), 'err', 3500);
+  }
   function addMenuItem(mid, pickRow) {
     const it = S.menu.find(m => m.id === mid);
     if (!it || !S.draft) return;
@@ -1299,13 +1305,14 @@
     const ti = pickRow && pickRow.querySelector('.pi-time');
     if (ti) {   /* подхватить время, которое ещё не «закоммичено» (клавиатура открыта) */
       const r = finishTime(ti.value);
-      if (r.bad) { if (!ti.classList.contains('err')) toast('Время должно быть от 00:00 до 23:59', 'err'); ti.classList.add('err'); return; }
+      if (r.bad) { if (!ti.classList.contains('err')) toast(TIME_ERR, 'err'); ti.classList.add('err'); try { ti.focus(); } catch (e) { /* ignore */ } return; }
       ti.value = r.v; ti.classList.remove('err');
       own = r.v;
       if (r.v) S.pTimes[mid] = r.v; else delete S.pTimes[mid];
-      if (document.activeElement === ti) ti.blur();   /* закрыть клавиатуру до того, как свяжем строку с меню */
+      if (document.activeElement === ti) ti.blur();   /* закрыть клавиатуру */
     }
-    const serve = own || S.pServe;
+    if (!own) { needTime(ti, it.name); return; }
+    const serve = own;
     const ex = S.draft.lines.find(l => l.mid === mid && serveOf(l) === serve && !String(l.note || '').trim());
     let L;
     if (ex) { ex.qty = round2(num(ex.qty) + 1); L = ex; }
@@ -1313,22 +1320,20 @@
       L = { id: uid(), serve: serve, name: it.name, qty: 1, price: num(it.price), note: '', mid: mid };
       S.draft.lines.push(L);
     }
-    /* блюдо добавлено без времени → время, которое вы введёте в его строке меню, проставится в этот заказ (в любом порядке: «+» → время или время → «+») */
-    if (serveOf(L)) delete S.pLink[mid]; else S.pLink[mid] = L.id;
-    markDirty();
+    markDirty(); clearErrToasts();
     if (ex) bumpLineRow(L); else appendLineRow(L);
     updateTotals(); updatePickBadges();
     const row = $$('.line').find((r, i) => S.draft.lines[i] && S.draft.lines[i].id === L.id);
     if (row && window.matchMedia('(min-width: 1100px)').matches) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
-  function saveOrder(doPrint, skipTimeCheck) {
+  function saveOrder(doPrint) {
     const d = S.draft;
     if (!d) return;
     const act = document.activeElement;
     if (act && act.classList && act.classList.contains('tm-in')) act.blur();   /* зафиксировать недописанное время */
     const badT = $('#lines .tm-in.err');
-    if (badT) { toast('Исправьте время подачи: от 00:00 до 23:59', 'err'); badT.focus(); badT.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
+    if (badT) { toast('Исправьте время подачи — ' + TIME_ERR.toLowerCase(), 'err'); badT.focus(); badT.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
     const errs = [];
     if (!String(d.name).trim()) errs.push(['name', 'Укажите ФИО гостя']);
     if (!d.date) errs.push(['date', 'Укажите дату']);
@@ -1338,14 +1343,22 @@
       if (el) { el.classList.add('err'); el.focus(); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
       return;
     }
+    /* бланк без времени подачи сохранить нельзя — у каждого блюда должно быть своё время */
     const missing = noTimeLines(d.lines);
-    if (missing.length && !skipTimeCheck) { askNoTime(missing, doPrint); return; }
+    if (missing.length) { askNoTime(missing, doPrint); return; }
     const isNew = !d.id;
     const id = d.id || Store.newId();
-    const lines = sortedLines(d.lines).filter(l => String(l.name).trim()).map(l => ({
-      id: l.id || uid(), serve: serveOf(l), name: String(l.name).trim(),
-      qty: num(l.qty) > 0 ? num(l.qty) : 1, price: Math.max(0, num(l.price)), note: String(l.note || '').trim(), mid: l.mid || ''
-    }));
+    const mrk = menuRanks();
+    const lines = sortedLines(d.lines).filter(l => String(l.name).trim()).map(l => {
+      const o = {
+        id: l.id || uid(), serve: serveOf(l), name: String(l.name).trim(),
+        qty: num(l.qty) > 0 ? num(l.qty) : 1, price: Math.max(0, num(l.price)), note: String(l.note || '').trim(), mid: l.mid || ''
+      };
+      const r = lineRank(l, mrk, false);
+      if (r !== NO_RANK) o.mr = r;           /* место в меню — для порядка в бланке (и у официантов, у которых меню нет) */
+      return o;
+    });
+    if (lines.some(l => !l.serve)) { askNoTime(noTimeLines(d.lines), doPrint); return; }   /* страховка: сюда попасть нельзя */
     const rec = {
       no: isNew ? nextNo() : (d.no || nextNo()),
       date: d.date, time: d.time || '', name: String(d.name).trim(), phone: String(d.phone || '').trim(),
@@ -1366,28 +1379,27 @@
     if (doPrint) setTimeout(() => printOrder(Object.assign({ id: id }, rec)), 400);
   }
 
-  /* перед сохранением: есть позиции без времени подачи — даём исправить или проставить одно время всем */
+  /* перед сохранением: есть позиции без времени подачи — сохранить с ними нельзя: укажите время или проставьте одно всем */
   function askNoTime(missing, doPrint) {
     const n = missing.length;
     const list = missing.slice(0, 6).map(l => '<li>' + esc(String(l.name).trim()) + (num(l.qty) !== 1 ? ' <i>×' + esc(fmt(l.qty)) + '</i>' : '') + '</li>').join('') +
       (n > 6 ? '<li class="more">и ещё ' + (n - 6) + '</li>' : '');
     const m = openModal('<h3>Нет времени подачи</h3>' +
-      '<p class="modal-text">Без времени: <b>' + n + '</b> ' + posWord(n) + '. В бланке они окажутся в самом конце списка.</p>' +
+      '<p class="modal-text">Без времени: <b>' + n + '</b> ' + posWord(n) + '. Бланк не сохранится, пока у каждого блюда не указано время подачи.</p>' +
       '<ul class="nt-list">' + list + '</ul>' +
       '<div class="nt-fill"><label class="fld"><span>Одно время для всех</span><input class="tm-in" id="ntTime" type="text" inputmode="numeric" autocomplete="off" maxlength="5" placeholder="ЧЧ:ММ" aria-label="Одно время для всех позиций без времени"></label>' +
       '<button type="button" class="btn" data-fill>Проставить и сохранить</button></div>' +
-      '<div class="modal-actions"><button type="button" class="btn" data-skip>Сохранить без времени</button><button type="button" class="btn primary" data-fix>Указать время</button></div>', 'sm nt-modal');
+      '<div class="modal-actions"><button type="button" class="btn primary" data-fix>Указать время</button></div>', 'sm nt-modal');
     const inp = $('#ntTime', m);
     bindTimeInputs(m, () => { });
     $('[data-fix]', m).onclick = () => { closeModal(); focusFirstNoTime(); };
-    $('[data-skip]', m).onclick = () => { closeModal(); saveOrder(doPrint, true); };
     const fill = () => {
       const r = finishTime(inp.value);
-      if (r.bad || !r.v) { inp.classList.add('err'); if (r.bad) toast('Время должно быть от 00:00 до 23:59', 'err'); inp.focus(); return; }
+      if (r.bad || !r.v) { inp.classList.add('err'); toast(TIME_ERR, 'err'); inp.focus(); return; }
       if (!S.draft) { closeModal(); return; }
       S.draft.lines.forEach(l => { if (!serveOf(l)) l.serve = r.v; });
       markDirty(); closeModal(); renderLines(); updatePickBadges();
-      saveOrder(doPrint, true);
+      saveOrder(doPrint);
     };
     $('[data-fill]', m).onclick = fill;
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); fill(); } });
@@ -1679,6 +1691,7 @@
     cleaning = true;
     try {
       const today = await trustedToday();
+      if (today) S.trustedDay = today;   /* «сегодня» по серверу — им же считается превью в настройках */
       if (!today || today < BUILD_DATE) return;
       const key = today + ':' + autoDays();
       if (!force && S.cleanedOn === key) return;
@@ -1706,7 +1719,7 @@
       const v = val();
       if (v == null) { info.textContent = 'Введите число от 0 до 365.'; return; }
       if (v === 0) { info.textContent = 'Автоудаление будет выключено.'; return; }
-      const t = todayISO();
+      const t = S.trustedDay || todayISO();
       const n = S.orders.filter(o => /^\d{4}-\d{2}-\d{2}$/.test(o.date || '') && addDays(o.date, v + 1) <= t).length;
       info.textContent = n ? 'Сразу после сохранения будет удалено заказов: ' + n + '.' : 'Сейчас под удаление ничего не попадает.';
     };
@@ -1908,6 +1921,7 @@
     el.innerHTML = '<div class="who"><small>' + (viewer ? 'Официант · только просмотр' : st.mode === 'cloud' ? 'Вы вошли как' : 'Режим') + '</small><b>' + esc(who) + '</b></div>' +
       (viewer ? '<button type="button" data-a="pass">' + ic('lock') + 'Сменить пароль</button>' :
         '<button type="button" data-a="backup">' + ic('download') + 'Резервная копия (JSON)</button>' +
+        '<button type="button" data-a="restore">' + ic('upload') + 'Восстановить из копии</button>' +
         '<button type="button" data-a="auto">' + ic('trash') + (autoDays() > 0 ? 'Автоудаление: ' + autoDays() + ' ' + daysWord(autoDays()) : 'Автоудаление: выкл.') + '</button>' +
         (canManage() ? '<button type="button" data-a="waiters">' + ic('users') + 'Официанты (просмотр)</button>' : '')) +
       (st.mode === 'cloud' ? '<button type="button" data-a="logout">' + ic('logout') + 'Выйти</button>' : '') +
@@ -1918,6 +1932,7 @@
       if (!b) return;
       el.remove();
       if (b.dataset.a === 'backup') exportBackup();
+      if (b.dataset.a === 'restore') pickBackup();
       if (b.dataset.a === 'auto') openAutoSettings();
       if (b.dataset.a === 'waiters') openWaiters();
       if (b.dataset.a === 'pass') openPassword();
@@ -1931,6 +1946,32 @@
       };
       document.addEventListener('click', off);
     }, 0);
+  }
+  function pickBackup() {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = '.json,application/json'; inp.hidden = true;
+    document.body.appendChild(inp);
+    inp.addEventListener('change', () => {
+      const f = inp.files && inp.files[0];
+      setTimeout(() => inp.remove(), 0);
+      if (!f) return;
+      const rd = new FileReader();
+      rd.onload = () => {
+        let data = null;
+        try { data = JSON.parse(String(rd.result)); } catch (e) { data = null; }
+        const n = data && ['categories', 'menu', 'orders'].reduce((a, c) => a + (Array.isArray(data[c]) ? data[c].length : 0), 0);
+        if (!data || !n) { toast('Этот файл не похож на резервную копию приложения.', 'err'); return; }
+        const m = openModal('<h3>Восстановить из копии?</h3><p class="modal-text">В файле: ' + n + ' записей (меню, категории, заказы). Они будут добавлены к текущим данным; записи с теми же номерами заменятся версиями из файла.</p><div class="modal-actions"><button type="button" class="btn" id="rsNo">Отмена</button><button type="button" class="btn primary" id="rsYes">Восстановить</button></div>', 'sm');
+        $('#rsNo', m).onclick = closeModal;
+        $('#rsYes', m).onclick = () => {
+          $('#rsYes', m).disabled = true;
+          Store.importBackup(data).then(c => { closeModal(); toast('Восстановлено: ' + Object.keys(c).map(k => c[k]).reduce((a, b) => a + b, 0) + ' записей', 'ok'); }, ex => { closeModal(); toast(Store.authErrorText(ex), 'err'); });
+        };
+      };
+      rd.onerror = () => toast('Не удалось прочитать файл.', 'err');
+      rd.readAsText(f);
+    });
+    inp.click();
   }
   function exportBackup() {
     const data = { app: 'vip-restobar', exportedAt: new Date().toISOString(), categories: S.cats, menu: S.menu, orders: S.orders };
@@ -1947,11 +1988,14 @@
   function syncInfo() {
     const st = Store.state;
     if (st.mode === 'local') return { cls: 'local', txt: 'Локально', title: 'Локальный режим', text: 'Данные сохраняются только в этом браузере, на этом устройстве. Чтобы заказы и меню были онлайн и на всех телефонах, подключите Firebase — шаги описаны в README.md (раздел «Подключение Firebase»).' };
+    if (st.error === 'permission' && st.backend === 'self') return { cls: 'bad', txt: 'Нет прав', title: 'Нет прав', text: 'У этой учётной записи нет права на это действие.' };
     if (st.error === 'permission') return { cls: 'bad', txt: 'Нет доступа', title: 'Нет доступа к базе', text: 'Проверьте правила Firestore и список разрешённых email в файле firestore.rules (см. README).' };
-    if (!st.online) return { cls: 'bad', txt: 'Нет сети', title: 'Нет соединения', text: 'Можно продолжать работать: изменения сохранятся на устройстве и отправятся в облако, как только появится интернет.' };
+    const srv = st.backend === 'self' ? 'на сервер' : 'в облако';
+    if (!st.online) return { cls: 'bad', txt: 'Нет сети', title: 'Нет соединения', text: 'Можно продолжать работать: изменения сохранятся на устройстве и отправятся ' + srv + ', как только появится интернет.' };
+    if (st.serverDown && st.backend === 'self') return { cls: 'bad', txt: 'Нет связи', title: 'Нет связи с сервером', text: 'Интернет есть, но сервер ресторана не отвечает. Приложение показывает данные, сохранённые на этом устройстве; всё, что вы создадите, отправится само, когда связь появится. Если так долго — проверьте, что сервер включён, или сообщите администратору.' };
     if (st.serverDown) return { cls: 'bad', txt: 'Нет связи', title: 'Нет связи с сервером', text: 'Интернет есть, но сервер данных (Google Firebase) не отвечает. Приложение показывает данные, сохранённые на этом устройстве; всё, что вы создадите, отправится само, когда связь появится. Если вы без VPN — Google может блокироваться вашим оператором: нажмите «Проверить связь».', check: true };
-    if (st.pending) return { cls: 'warn', txt: 'Синхронизация…', title: 'Синхронизация', text: 'Изменения отправляются в облако.' };
-    return { cls: 'ok', txt: 'Онлайн', title: 'Онлайн', text: 'Все данные сохранены в облаке и доступны на всех ваших устройствах.' };
+    if (st.pending) return { cls: 'warn', txt: 'Синхронизация…', title: 'Синхронизация', text: 'Изменения отправляются ' + srv + '.' };
+    return { cls: 'ok', txt: 'Онлайн', title: 'Онлайн', text: st.backend === 'self' ? 'Все данные сохранены на сервере ресторана и доступны на всех устройствах.' : 'Все данные сохранены в облаке и доступны на всех ваших устройствах.' };
   }
   function renderSync() {
     const i = syncInfo(), el = $('#syncPill');
@@ -1963,7 +2007,7 @@
   function showSyncInfo() {
     const i = syncInfo();
     const m = openModal('<h3>' + esc(i.title) + '</h3><p class="modal-text">' + esc(i.text) + '</p><div class="modal-actions">' +
-      (Store.state.mode === 'cloud' ? '<a class="btn left" href="net-check.html" target="_blank" rel="noopener">' + ic('cloud') + '<span>Проверить связь</span></a>' : '') +
+      (Store.state.backend === 'firebase' ? '<a class="btn left" href="net-check.html" target="_blank" rel="noopener">' + ic('cloud') + '<span>Проверить связь</span></a>' : '') +
       '<button type="button" class="btn primary" id="siOk">Понятно</button></div>', 'sm');
     $('#siOk', m).onclick = closeModal;
   }
@@ -1972,9 +2016,9 @@
     if (st.error && st.error !== lastErr) {
       lastErr = st.error;
       toast({
-        permission: 'Нет доступа к базе данных. Проверьте правила Firestore и список email в firestore.rules (см. README).',
-        sync: 'Не удалось получить данные из облака.',
-        write: 'Не удалось сохранить изменения в облаке. Проверьте соединение.',
+        permission: st.backend === 'self' ? 'Нет прав на это действие.' : 'Нет доступа к базе данных. Проверьте правила Firestore и список email в firestore.rules (см. README).',
+        sync: st.backend === 'self' ? 'Не удалось получить данные с сервера.' : 'Не удалось получить данные из облака.',
+        write: st.backend === 'self' ? 'Сервер не принял изменения. Данные обновлены с сервера.' : 'Не удалось сохранить изменения в облаке. Проверьте соединение.',
         storage: 'Не удалось записать в память браузера (возможно, она заполнена).'
       }[st.error] || 'Ошибка', 'err');
     } else if (!st.error) lastErr = null;
@@ -2028,6 +2072,13 @@
     const el = $('#login');
     el.hidden = false;
     el.dataset.built = 'fatal';
+    const self = Store.state.backend === 'self';
+    if (self) {
+      el.innerHTML = '<div class="fatal"><h1>Нет соединения</h1><p>Не удаётся связаться с сервером ВИАЙПИ. Проверьте интернет (Wi-Fi или мобильную сеть) и повторите. Если вы уже входили на этом устройстве, приложение откроется с сохранёнными данными, как только связь появится.</p>' +
+        '<div class="fatal-btns"><button type="button" class="btn primary" id="retry">Повторить</button></div></div>';
+      $('#retry').onclick = () => location.reload();
+      return;
+    }
     el.innerHTML = '<div class="fatal"><h1>Нет соединения</h1><p>Не удалось загрузить сервисы Google (Firebase). Проверьте интернет. Если вы без VPN — Google может быть недоступен у вашего оператора: нажмите «Проверить связь», она покажет, что именно блокируется.</p>' +
       '<div class="fatal-btns"><button type="button" class="btn primary" id="retry">Повторить</button><a class="btn" href="net-check.html">Проверить связь</a></div></div>';
     $('#retry').onclick = () => location.reload();
@@ -2147,7 +2198,7 @@
     /* если сервер отвечает долго — подсказка вместо «вечного» логотипа */
     setTimeout(() => {
       const sp = $('#splash');
-      if (sp && !sp.classList.contains('gone') && !sp.querySelector('.splash-hint')) sp.insertAdjacentHTML('beforeend', '<p class="splash-hint">Подключаюсь к серверу…<br><a href="net-check.html">Проверить связь</a></p>');
+      if (sp && !sp.classList.contains('gone') && !sp.querySelector('.splash-hint')) sp.insertAdjacentHTML('beforeend', '<p class="splash-hint">Подключаюсь к серверу…' + (Store.state.backend === 'self' ? '' : '<br><a href="net-check.html">Проверить связь</a>') + '</p>');
     }, 7000);
     registerSW();
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkVersion(); scheduleCleanup(); } });
