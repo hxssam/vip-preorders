@@ -16,7 +16,7 @@
 ------------------------------------------------------------------ */
 'use strict';
 
-const VERSION = '2026-12-04a';
+const VERSION = '2026-12-04b';
 const SHELL = 'vip-shell-' + VERSION;      /* файлы приложения: меняются с каждой версией */
 const EXT = 'vip-ext-v1';                  /* Firebase SDK и шрифты: живут между версиями */
 const NAV_TIMEOUT = 4000;

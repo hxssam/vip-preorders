@@ -82,7 +82,7 @@
   const lsDel = k => { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } };
   const clone = o => JSON.parse(JSON.stringify(o));
 
-  const APP_VERSION = '2026-12-04a';   /* держать в одном значении с version.json */
+  const APP_VERSION = '2026-12-04b';   /* держать в одном значении с version.json */
   const BUILD_DATE = '2026-11-25';     /* часы устройства «раньше» этой даты считаются неверными */
   const AUTO_DEFAULT = 3;              /* автоудаление: дней после даты заказа */
 
@@ -619,11 +619,16 @@
       }
       return true;
     });
-    const asc = S.f.range === 'upcoming' || S.f.range === 'today';
-    const key = o => (o.date || '') + ' ' + (o.time || '00:00');
+    /* порядок журнала: сверху ближайшее по дате — сегодня, завтра, дальше по возрастанию; ниже прошедшие (самые свежие первыми);
+       заказы без даты — в самом конце. Внутри одного дня — по времени, раньше выше. */
+    const grp = o => !o.date ? 2 : (o.date >= today ? 0 : 1);
     list.sort((a, b) => {
-      const c = key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0;
-      return (asc ? c : -c) || (num(b.no) - num(a.no));
+      const ga = grp(a), gb = grp(b);
+      if (ga !== gb) return ga - gb;
+      if (a.date !== b.date) return ga === 1 ? (a.date < b.date ? 1 : -1) : (a.date < b.date ? -1 : 1);
+      const ta = a.time || '00:00', tb = b.time || '00:00';
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      return num(a.no) - num(b.no);
     });
     return list;
   }
