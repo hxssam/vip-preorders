@@ -36,6 +36,9 @@
     cloud: '<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>',
     utensils: '<path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/>',
     file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h6"/>',
+    chart: '<path d="M4 20V11M10 20V4M16 20v-6M22 20H2"/>',
+    chevl: '<path d="M15 18l-6-6 6-6"/>',
+    chevr: '<path d="M9 18l6-6-6-6"/>',
     lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
     eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
     pause: '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>',
@@ -82,7 +85,7 @@
   const lsDel = k => { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } };
   const clone = o => JSON.parse(JSON.stringify(o));
 
-  const APP_VERSION = '2026-12-04b';   /* держать в одном значении с version.json */
+  const APP_VERSION = '2026-12-04c';   /* держать в одном значении с version.json */
   const BUILD_DATE = '2026-11-25';     /* часы устройства «раньше» этой даты считаются неверными */
   const AUTO_DEFAULT = 3;              /* автоудаление: дней после даты заказа */
 
@@ -91,7 +94,8 @@
 
   /* ============================ состояние ============================== */
   const S = {
-    cats: [], menu: [], orders: [], meta: [],
+    cats: [], menu: [], orders: [], meta: [], sales: [],
+    sm: '', salesOkUntil: 0,
     view: '', appShown: false, pendingRoute: false, seedChecked: false, bannerOff: false,
     draft: null, dirty: false, lastHash: '',
     f: { q: '', range: 'all', status: '', limit: 24 },
@@ -747,6 +751,231 @@
     box.innerHTML = html;
   }
 
+  /* ============================== ПРОДАЖИ ================================
+     Журнал продаж (коллекция sales) — по одной записи на заказ: { date, total, status, no, name, guests }.
+     • Запись всегда СВЕРЯЕТСЯ с заказом: изменили состав, цену, дату или статус — сумма в продажах обновится сама.
+     • Автоудаление бланка запись НЕ трогает (перед удалением она записывается): продажи за месяц и год сохраняются.
+     • Заказ, удалённый вручную (ошибочный/тестовый), уходит из продаж; «Отменён» в сумму не входит.
+     • На экране «живой» заказ всегда главнее записи, поэтому цифры точные даже до завершения синхронизации. */
+  const isISO = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+  const SALE_KEYS = ['date', 'total', 'status', 'no', 'name', 'guests'];
+  function saleOf(o) {
+    const n = normOrder(o);
+    return {
+      date: isISO(n.date) ? n.date : '', total: round2(num(o.total) || totals(n.lines).sum), status: STATUS[n.status] ? n.status : 'new',
+      no: num(n.no) | 0, name: String(n.name || '').trim().slice(0, 120), guests: String(n.guests || '').trim().slice(0, 12), updatedAt: Date.now()
+    };
+  }
+  const sameSale = (a, b) => !!a && SALE_KEYS.every(k => String(a[k] == null ? '' : a[k]) === String(b[k] == null ? '' : b[k]));
+  /* что нужно дописать/исправить в журнале продаж, чтобы он совпал с заказами */
+  function pendingSalesOps(orders) {
+    const cur = {};
+    S.sales.forEach(e => { cur[e.id] = e; });
+    const ops = [];
+    orders.forEach(o => { const e = saleOf(o); if (!sameSale(cur[o.id], e)) ops.push({ col: 'sales', id: o.id, data: e }); });
+    return ops;
+  }
+  let salesTimer = null;
+  function scheduleSalesSync() { clearTimeout(salesTimer); salesTimer = setTimeout(syncSales, 900); }
+  function syncSales() {
+    if (!S.appShown || !isStaff() || Store.state.salesDenied) return;
+    if (!Store.isLoaded('orders') || !Store.isLoaded('sales')) return;
+    if (Store.state.mode === 'cloud' && !Store.isSynced()) return;     /* не пишем по устаревшему кэшу */
+    const ops = pendingSalesOps(S.orders);
+    if (ops.length) Store.batch(ops);
+  }
+  /* строки для экрана: записи журнала, поверх них — живые заказы */
+  function salesRows() {
+    const by = {};
+    S.sales.forEach(e => { by[e.id] = { id: e.id, date: e.date || '', total: num(e.total), status: e.status || 'new', no: num(e.no), name: e.name || '', guests: e.guests || '', live: false }; });
+    S.orders.forEach(o => { const e = saleOf(o); by[o.id] = { id: o.id, date: e.date, total: e.total, status: e.status, no: e.no, name: e.name, guests: e.guests, live: true }; });
+    return Object.keys(by).map(k => by[k]);
+  }
+  function salesAgg() {
+    const rows = salesRows(), months = {};
+    rows.forEach(r => {
+      if (!isISO(r.date)) return;
+      const k = r.date.slice(0, 7), m = months[k] || (months[k] = { sum: 0, n: 0, cx: 0 });
+      if (r.status === 'cancelled') m.cx++;
+      else { m.sum = round2(m.sum + r.total); m.n++; }
+    });
+    return { rows: rows, months: months };
+  }
+  const MON_FULL = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
+  const MON_DAT = ['январю', 'февралю', 'марту', 'апрелю', 'маю', 'июню', 'июлю', 'августу', 'сентябрю', 'октябрю', 'ноябрю', 'декабрю'];   /* «к ноябрю» */
+  const MON_SHORT = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+  const monthLabel = k => cap(MON_FULL[+k.slice(5, 7) - 1]) + ' ' + k.slice(0, 4);
+  const shiftMonth = (k, d) => { const y = +k.slice(0, 4), m = +k.slice(5, 7) - 1 + d, dt = new Date(y + Math.floor(m / 12), ((m % 12) + 12) % 12, 1); return dt.getFullYear() + '-' + p2(dt.getMonth() + 1); };
+  const compactRub = v => v >= 1e6 ? (Math.round(v / 1e5) / 10).toLocaleString('ru-RU') + ' млн' : v >= 1e3 ? Math.round(v / 1e3).toLocaleString('ru-RU') + ' тыс' : String(Math.round(v));
+  const guestsWord = n => (n % 10 === 1 && n % 100 !== 11) ? 'гость' : ([2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100)) ? 'гостя' : 'гостей';
+  const banquetsWord = n => (n % 10 === 1 && n % 100 !== 11) ? 'банкет' : ([2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100)) ? 'банкета' : 'банкетов';
+
+  /* ---- PIN руководителя (необязательный): защита от случайного просмотра на общем устройстве ---- */
+  function sha256hex(str) {
+    const K = [], H = [];
+    for (let c = 2, n = 0; n < 64; c++) {
+      let pr = true; for (let d = 2; d * d <= c; d++) if (c % d === 0) { pr = false; break; }
+      if (!pr) continue;
+      if (n < 8) H[n] = (Math.pow(c, 0.5) % 1) * 4294967296 | 0;
+      K[n++] = (Math.pow(c, 1 / 3) % 1) * 4294967296 | 0;
+    }
+    const b = Array.prototype.slice.call(new TextEncoder().encode(str)), bl = b.length * 8;
+    b.push(0x80); while (b.length % 64 !== 56) b.push(0);
+    for (let i = 7; i >= 0; i--) b.push(i > 3 ? 0 : (bl >>> (i * 8)) & 255);
+    const rr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let o = 0; o < b.length; o += 64) {
+      const w = [];
+      for (let i = 0; i < 16; i++) w[i] = (b[o + i * 4] << 24) | (b[o + i * 4 + 1] << 16) | (b[o + i * 4 + 2] << 8) | b[o + i * 4 + 3];
+      for (let i = 16; i < 64; i++) {
+        const s0 = rr(w[i - 15], 7) ^ rr(w[i - 15], 18) ^ (w[i - 15] >>> 3), s1 = rr(w[i - 2], 17) ^ rr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let [a, bb, c, d, e, f, g, h] = H;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (h + (rr(e, 6) ^ rr(e, 11) ^ rr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+        const t2 = ((rr(a, 2) ^ rr(a, 13) ^ rr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c))) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+      }
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + bb) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+    }
+    return H.map(x => ('00000000' + (x >>> 0).toString(16)).slice(-8)).join('');
+  }
+  const salesLock = () => S.meta.find(m => m.id === 'sales_lock' && m.hash) || null;
+  const pinHash = (salt, pin) => sha256hex(salt + ':' + pin);
+  const salesLocked = () => !!salesLock() && !(S.salesOkUntil > Date.now());
+  const salesTouch = () => { if (salesLock()) S.salesOkUntil = Date.now() + 5 * 60 * 1000; };
+  const randSalt = () => { try { const a = new Uint32Array(4); crypto.getRandomValues(a); return Array.prototype.map.call(a, x => x.toString(16)).join(''); } catch (e) { return Date.now().toString(16) + Math.random().toString(16).slice(2); } };
+
+  function renderSales() {
+    S.view = 'sales';
+    S.draft = null;
+    if (!S.sm) S.sm = (S.trustedDay || todayISO()).slice(0, 7);
+    viewEl.innerHTML =
+      '<section class="page sales-page">' +
+      '<div class="page-head"><div><p class="eyebrow">Для руководителя</p><h1>Продажи</h1></div>' +
+      '<div class="head-actions" id="sHead"></div></div>' +
+      '<div id="sBody"></div></section>';
+    renderSalesBody();
+  }
+
+  function renderSalesBody() {
+    const body = $('#sBody');
+    if (!body || S.view !== 'sales') return;
+    const head = $('#sHead');
+    const lock = salesLock();
+    if (salesLocked()) {
+      if (head) head.innerHTML = '';
+      if ($('#pinIn', body)) return;     /* экран ввода уже открыт — не сбиваем набор */
+      body.innerHTML = '<div class="card sales-lock"><div class="sl-ic">' + ic('lock') + '</div><h2>Раздел защищён PIN-кодом</h2>' +
+        '<p class="sub">Продажи видит только руководитель. Введите PIN.</p>' +
+        '<form id="pinForm" autocomplete="off"><input id="pinIn" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="• • • •" aria-label="PIN-код" autocomplete="off">' +
+        '<p class="login-err" id="pinErr" role="alert"></p><button class="btn primary" type="submit">Открыть</button></form></div>';
+      const f = $('#pinForm', body);
+      f.onsubmit = e => {
+        e.preventDefault();
+        const v = $('#pinIn', body).value.trim();
+        if (lock && pinHash(lock.salt, v) === lock.hash) { S.salesOkUntil = Date.now() + 5 * 60 * 1000; renderSalesBody(); return; }
+        $('#pinErr', body).textContent = 'Неверный PIN.'; $('#pinIn', body).value = ''; $('#pinIn', body).focus();
+      };
+      setTimeout(() => { const i = $('#pinIn'); if (i) i.focus(); }, 60);
+      return;
+    }
+    salesTouch();
+    if (head) {
+      head.innerHTML = '<button type="button" class="btn" id="sPin">' + ic('lock') + '<span>' + (lock ? 'PIN: вкл.' : 'Защитить PIN-кодом') + '</span></button>' +
+        (lock ? '<button type="button" class="btn" id="sLock">' + ic('x') + '<span>Закрыть</span></button>' : '');
+      $('#sPin', head).onclick = openPinModal;
+      const lk = $('#sLock', head); if (lk) lk.onclick = () => { S.salesOkUntil = 0; renderSalesBody(); };
+    }
+    const agg = salesAgg(), months = agg.months;
+    const cur = S.sm, year = cur.slice(0, 4);
+    const m = months[cur] || { sum: 0, n: 0, cx: 0 };
+    const prev = months[shiftMonth(cur, -1)];
+    let yearSum = 0, yearN = 0;
+    for (let i = 1; i <= 12; i++) { const y = months[year + '-' + p2(i)]; if (y) { yearSum = round2(yearSum + y.sum); yearN += y.n; } }
+    const avg = m.n ? Math.round(m.sum / m.n) : 0;
+    let delta = '';
+    if (prev && prev.sum > 0) {
+      const pc = Math.round((m.sum - prev.sum) / prev.sum * 100);
+      delta = '<em class="' + (pc > 0 ? 'up' : pc < 0 ? 'down' : '') + '">' + (pc > 0 ? '▲ +' : pc < 0 ? '▼ ' : '') + pc + '% к ' + MON_DAT[+shiftMonth(cur, -1).slice(5, 7) - 1] + '</em>';
+    }
+    /* график по месяцам выбранного года */
+    let max = 0;
+    for (let i = 1; i <= 12; i++) { const y = months[year + '-' + p2(i)]; if (y && y.sum > max) max = y.sum; }
+    let bars = '';
+    for (let i = 1; i <= 12; i++) {
+      const k = year + '-' + p2(i), y = months[k], v = y ? y.sum : 0, h = max > 0 ? Math.max(v > 0 ? 6 : 0, Math.round(v / max * 100)) : 0;
+      bars += '<button type="button" class="sbar ' + (k === cur ? 'on' : '') + (v > 0 ? '' : ' zero') + '" data-m="' + k + '" aria-label="' + esc(monthLabel(k) + ': ' + money(v)) + '">' +
+        '<i class="sb-v">' + (v > 0 ? esc(compactRub(v)) : '') + '</i><span class="sb-col"><u style="height:' + h + '%"></u></span><b>' + MON_SHORT[i - 1] + '</b></button>';
+    }
+    const list = agg.rows.filter(r => isISO(r.date) && r.date.slice(0, 7) === cur)
+      .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0) || (b.no - a.no));
+    let rowsHtml = '', lastD = null;
+    list.forEach(r => {
+      if (r.date !== lastD) { rowsHtml += '<div class="dh sm"><span>' + esc(cap(fmtShort(r.date))) + '</span></div>'; lastD = r.date; }
+      const cx = r.status === 'cancelled';
+      const tag = cx ? '<span class="sr-tag cx">Отменён — не входит в сумму</span>' : (r.live ? '' : '<span class="sr-tag arch" title="Бланк удалён автоматически, продажа сохранена">архив · бланк удалён</span>');
+      const g = num(r.guests) > 0 ? ' · ' + esc(r.guests) + ' ' + guestsWord(num(r.guests)) : '';
+      const inner = '<div class="sr-main"><span class="sr-no">№ ' + esc(pad(r.no)) + '</span><b class="sr-name">' + esc(r.name || 'Без имени') + '</b></div>' +
+        '<div class="sr-sub">' + esc(STATUS[r.status] || STATUS.new) + g + ' ' + tag + '</div><div class="sr-sum">' + esc(money(r.total)) + '</div>';
+      rowsHtml += r.live ? '<a class="srow ' + (cx ? 'cx' : '') + '" href="#/view/' + encodeURIComponent(r.id) + '">' + inner + '</a>' : '<div class="srow arch ' + (cx ? 'cx' : '') + '">' + inner + '</div>';
+    });
+    const denied = Store.state.salesDenied;
+    body.innerHTML =
+      (denied ? '<div class="card sales-warn" role="alert"><b>Журнал продаж ещё не подключён к облаку.</b><p>Обновите правила Firestore: Firebase Console → Firestore Database → Rules → вставьте файл <code>firestore.rules</code> из архива → Publish. ' +
+        'До этого цифры считаются по заказам, которые сейчас в журнале, а <b>автоудаление приостановлено</b>, чтобы не потерять продажи.</p></div>' : '') +
+      '<div class="sales-kpis">' +
+      '<div class="stat big"><div class="mnav"><button type="button" class="icon-btn" id="mPrev" aria-label="Предыдущий месяц">' + ic('chevl') + '</button>' +
+      '<span>' + esc(monthLabel(cur)) + '</span><button type="button" class="icon-btn" id="mNext" aria-label="Следующий месяц">' + ic('chevr') + '</button></div>' +
+      '<b>' + esc(money(m.sum)) + '</b><em>Продажи за месяц</em>' + delta + '</div>' +
+      '<div class="stat big"><div class="mnav y"><span>' + esc(year) + ' год</span></div><b>' + esc(money(yearSum)) + '</b><em>Продажи за год · ' + yearN + ' ' + banquetsWord(yearN) + '</em></div>' +
+      '<div class="stat"><span>Банкетов в месяце</span><b>' + m.n + '</b><em>' + (m.cx ? 'отменено: ' + m.cx : 'без отмен') + '</em></div>' +
+      '<div class="stat"><span>Средний чек</span><b>' + esc(fmt(avg)) + ' ₽</b><em>за банкет</em></div></div>' +
+      '<div class="card"><div class="card-h"><h2>Год ' + esc(year) + ' по месяцам</h2></div><div class="sbars" id="sBars">' + bars + '</div></div>' +
+      '<div class="card"><div class="card-h"><h2>' + esc(monthLabel(cur)) + ' — заказы</h2></div>' +
+      (list.length ? '<div class="slist">' + rowsHtml + '</div>' : '<p class="sub">В этом месяце заказов нет.</p>') +
+      '<p class="sales-note">Сумма берётся из самого заказа: изменили позиции, цену, дату или статус — продажи обновятся сами. ' +
+      'Отменённые заказы в сумму не входят. Когда бланк удаляется автоматически, продажа остаётся в архиве. Если заказ удалить вручную, он исчезает и из продаж.</p></div>';
+    $('#mPrev', body).onclick = () => { S.sm = shiftMonth(S.sm, -1); renderSalesBody(); };
+    $('#mNext', body).onclick = () => { S.sm = shiftMonth(S.sm, 1); renderSalesBody(); };
+    $$('#sBars [data-m]', body).forEach(b => { b.onclick = () => { S.sm = b.dataset.m; renderSalesBody(); }; });
+  }
+
+  function openPinModal() {
+    const lock = salesLock();
+    const m = openModal('<h3>PIN-код раздела «Продажи»</h3>' +
+      '<p class="modal-text">PIN защищает раздел от случайного просмотра на общем устройстве. Это защита интерфейса: пользуйтесь им вместе с отдельным аккаунтом руководителя.</p>' +
+      '<form id="pinSet" autocomplete="off">' +
+      (lock ? '<label class="fld"><span>Текущий PIN</span><input name="old" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>' : '') +
+      '<label class="fld"><span>' + (lock ? 'Новый PIN' : 'PIN') + ' <i>4–8 цифр</i></span><input name="n1" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>' +
+      '<label class="fld"><span>Повторите PIN</span><input name="n2" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>' +
+      '<p class="login-err" id="pinSetErr" role="alert"></p>' +
+      '<div class="modal-actions">' + (lock ? '<button type="button" class="btn" id="pinOff">Отключить PIN</button>' : '') +
+      '<button type="button" class="btn" data-no>Отмена</button><button type="submit" class="btn primary">Сохранить</button></div></form>', 'sm');
+    const f = $('#pinSet', m), err = $('#pinSetErr', m);
+    $('[data-no]', m).onclick = closeModal;
+    const okOld = () => { if (!lock) return true; const o = String(f.elements.old.value).trim(); return pinHash(lock.salt, o) === lock.hash; };
+    const off = $('#pinOff', m);
+    if (off) off.onclick = () => {
+      if (!okOld()) { err.textContent = 'Текущий PIN неверный.'; return; }
+      Store.remove('meta', 'sales_lock'); S.salesOkUntil = 0;
+      closeModal(); toast('PIN отключён', 'ok'); renderSalesBody();
+    };
+    f.onsubmit = e => {
+      e.preventDefault();
+      const a = String(f.elements.n1.value).trim(), b = String(f.elements.n2.value).trim();
+      if (!okOld()) { err.textContent = 'Текущий PIN неверный.'; return; }
+      if (!/^\d{4,8}$/.test(a)) { err.textContent = 'PIN — от 4 до 8 цифр.'; return; }
+      if (a !== b) { err.textContent = 'PIN-коды не совпадают.'; return; }
+      const salt = randSalt();
+      Store.save('meta', 'sales_lock', { salt: salt, hash: pinHash(salt, a), updatedAt: Date.now() });
+      S.salesOkUntil = Date.now() + 5 * 60 * 1000;
+      closeModal(); toast('PIN сохранён', 'ok'); renderSalesBody();
+    };
+    setTimeout(() => (f.elements.old || f.elements.n1).focus(), 80);
+  }
+
   /* ============================ просмотр бланка ========================= */
   function noTimeBar(n, id) {
     const miss = noTimeLines(n.lines);
@@ -793,9 +1022,10 @@
     };
     $('#vDup').onclick = () => duplicateOrder(o);
     $('#vDel').onclick = async () => {
-      const ok = await confirmBox({ title: 'Удалить заказ?', text: 'Заказ № ' + pad(n.no) + ' (' + (n.name || 'без имени') + ') будет удалён без возможности восстановления.', ok: 'Удалить', danger: true });
+      const ok = await confirmBox({ title: 'Удалить заказ?', text: 'Заказ № ' + pad(n.no) + ' (' + (n.name || 'без имени') + ') будет удалён без возможности восстановления и уберётся из продаж.', ok: 'Удалить', danger: true });
       if (!ok) return;
       Store.remove('orders', o.id);
+      Store.remove('sales', o.id);   /* удалили заказ вручную (ошибочный/тестовый) — продажа тоже снимается; автоудаление её, наоборот, сохраняет */
       toast('Заказ удалён', 'ok');
       location.hash = '#/orders';
     };
@@ -1208,11 +1438,11 @@
       if (!empty) {
         const ok = await confirmBox(isNew
           ? { title: 'Удалить этот бланк?', text: 'Всё, что вы уже ввели в новый бланк, будет удалено. В журнал он не попадёт.', ok: 'Удалить', danger: true }
-          : { title: 'Удалить заказ?', text: 'Заказ № ' + pad(d.no) + ' (' + (String(d.name || '').trim() || 'без имени') + ') будет удалён без возможности восстановления.', ok: 'Удалить', danger: true });
+          : { title: 'Удалить заказ?', text: 'Заказ № ' + pad(d.no) + ' (' + (String(d.name || '').trim() || 'без имени') + ') будет удалён без возможности восстановления и уберётся из продаж.', ok: 'Удалить', danger: true });
         if (!ok) return;
       }
       clearTimeout(draftTimer);
-      if (isNew) lsDel('vip.draft'); else Store.remove('orders', d.id);
+      if (isNew) lsDel('vip.draft'); else { Store.remove('orders', d.id); Store.remove('sales', d.id); }
       S.dirty = false; S.draft = null;
       if (!empty) toast(isNew ? 'Бланк удалён' : 'Заказ удалён', 'ok');
       location.hash = '#/orders';
@@ -1690,7 +1920,8 @@
   function scheduleCleanup(force) { clearTimeout(cleanTimer); cleanTimer = setTimeout(() => autoCleanup(!!force), force ? 200 : 1500); }
   async function autoCleanup(force) {
     if (cleaning || !S.appShown || !isStaff() || autoDays() <= 0) return;
-    if (!Store.isLoaded('orders') || !Store.isLoaded('meta')) return;
+    if (!Store.isLoaded('orders') || !Store.isLoaded('meta') || !Store.isLoaded('sales')) return;
+    if (Store.state.salesDenied) return;   /* журнал продаж недоступен (правила Firestore не обновлены) — ничего не удаляем, чтобы не потерять продажи */
     if (Store.state.mode === 'cloud' && !Store.isSynced()) return;
     if ($('.modal')) { scheduleCleanup(force); return; }
     cleaning = true;
@@ -1708,7 +1939,8 @@
         const ok = await confirmBox({ title: 'Удалить старые заказы?', text: 'Найдено заказов старше ' + autoDays() + ' ' + daysWord(autoDays()) + ' после даты: ' + old.length + '. Удалить их из журнала? (Резервную копию можно скачать в меню профиля.)', ok: 'Удалить ' + old.length, danger: true });
         if (!ok) return;
       }
-      await Store.batch(old.map(o => ({ col: 'orders', id: o.id, del: true })));
+      /* продажа записывается в журнал продаж В ТОМ ЖЕ пакете, что и удаление бланка: бланка уже не будет, а сумма в продажах останется */
+      await Store.batch(pendingSalesOps(old).concat(old.map(o => ({ col: 'orders', id: o.id, del: true }))));
       toast('Автоудаление: удалено старых заказов — ' + old.length, 'ok');
     } catch (e) { console.error('Автоудаление', e); } finally { cleaning = false; }
   }
@@ -1903,7 +2135,7 @@
   }
 
   /* ======================== шапка, вход, состояние ====================== */
-  const NAV = [['orders', 'list', 'Журнал'], ['new', 'plus', 'Новый заказ'], ['menu', 'book', 'Меню']];
+  const NAV = [['orders', 'list', 'Журнал'], ['new', 'plus', 'Новый заказ'], ['menu', 'book', 'Меню'], ['sales', 'chart', 'Продажи']];
   function setupChrome() {
     $$('[data-nav]').forEach(a => {
       const n = NAV.find(x => x[0] === a.dataset.nav);
@@ -1964,9 +2196,9 @@
       rd.onload = () => {
         let data = null;
         try { data = JSON.parse(String(rd.result)); } catch (e) { data = null; }
-        const n = data && ['categories', 'menu', 'orders'].reduce((a, c) => a + (Array.isArray(data[c]) ? data[c].length : 0), 0);
+        const n = data && ['categories', 'menu', 'orders', 'sales'].reduce((a, c) => a + (Array.isArray(data[c]) ? data[c].length : 0), 0);
         if (!data || !n) { toast('Этот файл не похож на резервную копию приложения.', 'err'); return; }
-        const m = openModal('<h3>Восстановить из копии?</h3><p class="modal-text">В файле: ' + n + ' записей (меню, категории, заказы). Они будут добавлены к текущим данным; записи с теми же номерами заменятся версиями из файла.</p><div class="modal-actions"><button type="button" class="btn" id="rsNo">Отмена</button><button type="button" class="btn primary" id="rsYes">Восстановить</button></div>', 'sm');
+        const m = openModal('<h3>Восстановить из копии?</h3><p class="modal-text">В файле: ' + n + ' записей (меню, категории, заказы, продажи). Они будут добавлены к текущим данным; записи с теми же номерами заменятся версиями из файла.</p><div class="modal-actions"><button type="button" class="btn" id="rsNo">Отмена</button><button type="button" class="btn primary" id="rsYes">Восстановить</button></div>', 'sm');
         $('#rsNo', m).onclick = closeModal;
         $('#rsYes', m).onclick = () => {
           $('#rsYes', m).disabled = true;
@@ -1979,7 +2211,7 @@
     inp.click();
   }
   function exportBackup() {
-    const data = { app: 'vip-restobar', exportedAt: new Date().toISOString(), categories: S.cats, menu: S.menu, orders: S.orders };
+    const data = { app: 'vip-restobar', exportedAt: new Date().toISOString(), categories: S.cats, menu: S.menu, orders: S.orders, sales: S.sales };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -2152,6 +2384,7 @@
       case 'edit': renderEditor(r.id); setNav('orders'); break;
       case 'view': renderView(r.id); setNav('orders'); break;
       case 'menu': renderMenu(); setNav('menu'); break;
+      case 'sales': renderSales(); setNav('sales'); break;
       default: location.replace('#/orders'); return;
     }
     document.body.dataset.view = S.view;
@@ -2167,6 +2400,7 @@
     switch (S.view) {
       case 'orders': if (col === 'orders') renderOrdersBody(); break;
       case 'menu': if (col === 'menu' || col === 'categories') renderMenuBody(); break;
+      case 'sales': if (col === 'orders' || col === 'sales' || col === 'meta') renderSalesBody(); break;
       case 'view':
         if (col === 'orders') { S.quiet = true; renderView(parseRoute().id); S.quiet = false; }
         break;
@@ -2193,9 +2427,10 @@
     setupChrome();
     Store.watch('categories', d => { S.cats = d; refresh('categories'); });
     Store.watch('menu', d => { S.menu = d; refresh('menu'); maybeSeed(); });
-    Store.watch('orders', d => { S.orders = d; refresh('orders'); scheduleCleanup(); });
+    Store.watch('orders', d => { S.orders = d; refresh('orders'); scheduleCleanup(); scheduleSalesSync(); });
+    Store.watch('sales', d => { S.sales = d; refresh('sales'); scheduleCleanup(); scheduleSalesSync(); });
     Store.watch('meta', d => { S.meta = d; maybeSeed(); refreshAutoNote(); scheduleCleanup(); });
-    Store.onState(st => { onState(st); if (S.deferred) maybeFlushDeferred(); maybeSeed(); scheduleCleanup(); });
+    Store.onState(st => { onState(st); if (S.deferred) maybeFlushDeferred(); maybeSeed(); scheduleCleanup(); scheduleSalesSync(); if (S.view === 'sales' && S.salesDenied !== !!st.salesDenied) { S.salesDenied = !!st.salesDenied; renderSalesBody(); } });
 
     window.addEventListener('hashchange', onHash);
     /* веб-шрифты грузятся фоном и могут прийти позже — подгоняем бланки по факту */

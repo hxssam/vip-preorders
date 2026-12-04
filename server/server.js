@@ -30,7 +30,7 @@ var PORT = parseInt(process.env.PORT || '3000', 10);
 var HOST = process.env.HOST || '0.0.0.0';
 var COOKIE = 'vip_sid';
 var SESSION_DAYS = 60;
-var COLS = ['categories', 'menu', 'orders', 'meta'];      /* то, что видит и меняет персонал */
+var COLS = ['categories', 'menu', 'orders', 'meta', 'sales'];      /* то, что видит и меняет персонал (sales — продажи для руководителя) */
 var VIEW_COLS = ['orders'];                               /* официант видит только заказы */
 var MAX_BODY = 12 * 1024 * 1024;
 var DEFAULT_STAFF = 'staff@vip.com';
@@ -426,7 +426,7 @@ function broadcastUsers() {
 function importBackup(b) {
   if (!b || typeof b !== 'object') return null;
   var counts = {}, any = false, changes = [];
-  ['categories', 'menu', 'orders'].forEach(function (c) {
+  ['categories', 'menu', 'orders', 'sales'].forEach(function (c) {
     if (!Array.isArray(b[c])) return;
     any = true; counts[c] = 0;
     b[c].forEach(function (d) {

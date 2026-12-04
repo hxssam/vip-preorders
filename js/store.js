@@ -11,7 +11,7 @@
   'use strict';
 
   var FB_VERSION = '10.14.1';
-  var COLS = ['categories', 'menu', 'orders', 'meta'];   /* всё, что видит и меняет персонал */
+  var COLS = ['categories', 'menu', 'orders', 'meta', 'sales'];   /* всё, что видит и меняет персонал (sales — журнал продаж руководителя) */
   var ALL = COLS.concat(['users']);                       /* + список официантов (только персонал) */
   var VIEW_COLS = ['orders'];                             /* официант (только просмотр) читает лишь заказы */
   var VIEWER_DOMAIN = '@waiter.vip';                      /* логин «ivan» → почта ivan@waiter.vip (письма не отправляются) */
@@ -36,6 +36,7 @@
     online: navigator.onLine !== false,
     pending: false,
     error: null,       // 'permission' | 'sync' | 'write' | 'storage' | null
+    salesDenied: false, // правила Firestore ещё не разрешают раздел «Продажи» (остальное работает как обычно)
     loadError: false,  // не удалось загрузить Firebase
     serverDown: false  // интернет есть, но сервер Google (Firestore) не отвечает — работаем с данными устройства
   };
@@ -97,11 +98,20 @@
     emitState();
   }
 
+  /* Запись только в «Продажи» — «мягкая»: если правила Firestore ещё не обновлены, это не должно ломать
+     ни сохранение заказов, ни общий индикатор ошибок. Разрешает true/false. */
+  function salesOnly(ops) { return ops.every(function (op) { return op.col === 'sales'; }); }
+  function salesWriteFailed(e) {
+    console.warn('Запись в «Продажи» не прошла', e);
+    if (e && e.code === 'permission-denied') { state.salesDenied = true; emitState(); }
+    return false;
+  }
   function batch(ops) {
     if (!ops || !ops.length) return Promise.resolve();
     applyOps(ops);
     if (SELF) return selfBatch(ops);
-    if (!CLOUD || !fb) return Promise.resolve();
+    if (!CLOUD || !fb) return Promise.resolve(true);
+    var soft = salesOnly(ops);
     var F = fb.F, jobs = [];
     for (var i = 0; i < ops.length; i += 400) {
       var b = F.writeBatch(fb.db);
@@ -112,6 +122,7 @@
       });
       jobs.push(b.commit());
     }
+    if (soft) return Promise.all(jobs).then(function () { return true; }, salesWriteFailed);
     return Promise.all(jobs).catch(writeError);
   }
   function save(col, id, data) { return batch([{ col: col, id: id, data: data }]); }
@@ -135,7 +146,7 @@
     if (!CLOUD) return true;
     if (SELF) return self.synced;
     if (state.role === 'viewer') return !!fromServer.orders;
-    return !!(fromServer.categories && fromServer.menu && fromServer.meta);
+    return !!(fromServer.categories && fromServer.menu && fromServer.meta && (fromServer.sales || state.salesDenied));
   }
 
   /* ---------- «сервер не отвечает» ---------- */
@@ -161,7 +172,7 @@
         { includeMetadataChanges: true },
         function (snap) {
           var md = snap.metadata;
-          if (!md.fromCache) { fromServer[col] = true; if (state.serverDown && isSynced()) state.serverDown = false; }
+          if (!md.fromCache) { fromServer[col] = true; if (col === 'sales') state.salesDenied = false; if (state.serverDown && isSynced()) state.serverDown = false; }
           pendingCol[col] = md.hasPendingWrites;
           state.pending = ALL.some(function (c) { return pendingCol[c]; });
           if (state.error === 'permission' || state.error === 'sync') state.error = null;
@@ -175,6 +186,10 @@
         function (err) {
           console.error('Ошибка чтения ' + col, err);
           if (col === 'users') { emit(col, []); emitState(); return; }   /* правила без раздела «официанты» ещё не обновлены — не мешаем работе */
+          if (col === 'sales') {                                          /* правила без раздела «Продажи» ещё не обновлены — остальное работает */
+            if (err && err.code === 'permission-denied') state.salesDenied = true;
+            emit(col, cache[col]); emitState(); return;
+          }
           if (err && err.code === 'permission-denied' && state.role === 'viewer') { recheckRole(); return; }   /* доступ отозван? */
           state.error = (err && err.code === 'permission-denied') ? 'permission' : 'sync';
           emit(col, cache[col]);
@@ -706,7 +721,7 @@
   function importBackup(data) {
     if (!data || typeof data !== 'object') return Promise.reject({ code: 'vip/bad-backup' });
     var ops = [], counts = {};
-    ['categories', 'menu', 'orders'].forEach(function (c) {
+    ['categories', 'menu', 'orders', 'sales'].forEach(function (c) {
       if (!Array.isArray(data[c])) return;
       counts[c] = 0;
       data[c].forEach(function (d) {

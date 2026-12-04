@@ -27,9 +27,9 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true;
     }
 
-    // Меню, категории, настройки — только персонал.
+    // Меню, категории, настройки и журнал продаж — только персонал (официанты продажи не видят).
     match /{col}/{docId} {
-      allow read, write: if isStaff() && col in ['menu', 'categories', 'meta'];
+      allow read, write: if isStaff() && col in ['menu', 'categories', 'meta', 'sales'];
     }
 
     // Заказы: персонал читает и меняет, официант — только читает.
