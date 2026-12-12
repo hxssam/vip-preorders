@@ -23,6 +23,8 @@
     search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
     x: '<path d="M18 6L6 18M6 6l12 12"/>',
     check: '<path d="M20 6L9 17l-5-5"/>',
+    send: '<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/>',
+    warn: '<path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>',
     upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>',
@@ -85,7 +87,7 @@
   const lsDel = k => { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } };
   const clone = o => JSON.parse(JSON.stringify(o));
 
-  const APP_VERSION = '2026-12-04c';   /* держать в одном значении с version.json */
+  const APP_VERSION = '2026-12-12a';   /* держать в одном значении с version.json */
   const BUILD_DATE = '2026-11-25';     /* часы устройства «раньше» этой даты считаются неверными */
   const AUTO_DEFAULT = 3;              /* автоудаление: дней после даты заказа */
 
@@ -701,6 +703,72 @@
       '<div class="stat"><span>Всего заказов</span><b>' + S.orders.length + '</b><em>в журнале</em></div>';
   }
 
+  /* ===================== связь с кухней: «банкет получен и проверен» =====================
+     Worker кухни после каждого сохранения заказа забирает его в приложение кухни и пишет статус в документ meta/kitchen
+     (m[id] = { st: 'got' | 'ok' | 'chg', t, by, u }):
+       got — банкет передан кухне и ждёт, пока шеф-повар нажмёт «Получил и проверил»;
+       ok  — шеф нажал кнопку (t — время, by — кто);
+       chg — заказ изменили ПОСЛЕ проверки: шеф увидит правки и подтвердит заново.
+     u — версия заказа (updatedAt), которую кухня уже видела: так видно, дошли ли до кухни самые свежие правки.
+     Пока документа meta/kitchen нет (кухня ещё не обновлена), статус не показывается — ложных тревог не бывает. */
+  const KIT_GRACE = 150000;      /* столько даём на передачу после сохранения, прежде чем тревожить */
+  function kitHM(t) { const d = new Date(Number(t) || 0); return isFinite(d) && t ? p2(d.getHours()) + ':' + p2(d.getMinutes()) : ''; }
+  function kitWhen(t) {
+    if (!t) return '';
+    const d = new Date(Number(t));
+    const day = toISO(d) === todayISO() ? 'сегодня' : p2(d.getDate()) + '.' + p2(d.getMonth() + 1);
+    return day + ' в ' + kitHM(t);
+  }
+  function kitInfo(o) {
+    if (!o || isViewer() || o.status === 'cancelled' || !isISO(o.date)) return null;
+    if (o.date < addDays(todayISO(), -1)) return null;                  /* кухня берёт заказы со вчерашнего дня */
+    const doc = S.meta.find(m => m.id === 'kitchen');
+    if (!doc) return null;
+    const k = doc.m && typeof doc.m === 'object' ? doc.m[o.id] : null;
+    const ver = num(o.updatedAt) || num(o.createdAt) || 0;
+    const young = ver > 0 && Date.now() - ver < KIT_GRACE;
+    const offline = Store.state.online === false || !!Store.state.pending;
+    const stale = !!k && ver > num(k.u);                                /* кухня ещё не видела самую свежую версию заказа */
+    if (!k || stale) {
+      if (offline) return { k: 'wait', short: 'Ждёт сети — уйдёт на кухню само', title: 'Ждёт сети — заказ уйдёт на кухню сам', sub: 'Как только появится интернет, заказ передастся и здесь появится статус.' };
+      if (young) return k
+        ? { k: 'upd', short: 'Изменения уходят на кухню…', title: 'Изменения уходят на кухню…', sub: 'Это займёт несколько секунд.' }
+        : { k: 'send', short: 'Отправляется на кухню…', title: 'Отправляется на кухню…', sub: 'Это займёт несколько секунд.' };
+      return { k: 'miss', short: k ? 'Правки не дошли до кухни' : 'Пока не передан на кухню', title: k ? 'Последние правки пока не дошли до кухни' : 'Заказ пока не передан на кухню',
+        sub: 'Проверьте интернет. Если статус не меняется больше пары минут — сообщите на кухню.' };
+    }
+    const by = String(k.by || '').trim();
+    if (k.st === 'ok') return { k: 'ok', short: 'Кухня получила и проверила', title: 'Кухня получила и проверила банкет', sub: kitWhen(k.t) + (by ? ' · ' + by : '') };
+    if (k.st === 'chg') return { k: 'chg', short: 'Изменён · кухня проверит заново', title: 'Заказ изменён после проверки кухни',
+      sub: 'Кухня видит правки и подтвердит заново' + (k.t ? ' · правки ' + kitWhen(k.t) : '') };
+    return { k: 'got', short: 'Передан кухне · ждёт подтверждения', title: 'Передан на кухню — ждём подтверждения',
+      sub: 'Шеф-повар ещё не отметил, что получил и проверил банкет' + (k.t ? ' · передан ' + kitWhen(k.t) : '') };
+  }
+  const KIT_IC = { send: 'clock', upd: 'clock', wait: 'clock', miss: 'warn', got: 'send', ok: 'check', chg: 'edit' };
+  function kitInner(o, bar) {
+    const i = kitInfo(o);
+    if (!i) return { sig: '', html: '' };
+    const sig = i.k + '|' + (bar ? i.title + '|' + i.sub : i.short);
+    const html = bar
+      ? '<div class="kit-bar kit-' + i.k + '" role="status">' + ic(KIT_IC[i.k]) + '<span><b>' + esc(i.title) + '</b>' + (i.sub ? '<em>' + esc(i.sub) + '</em>' : '') + '</span></div>'
+      : '<span class="kit-chip kit-' + i.k + '" title="' + esc(i.title + (i.sub ? ' — ' + i.sub : '')) + '">' + ic(KIT_IC[i.k]) + '<span>' + esc(i.short) + '</span></span>';
+    return { sig, html };
+  }
+  /* место под статус есть всегда (даже пустое) — поэтому он появляется и меняется на месте, без перерисовки страницы */
+  function kitSlot(o, bar) {
+    const r = kitInner(o, bar);
+    return '<div class="kit-slot' + (bar ? ' is-bar' : '') + '" data-kit="' + esc(o.id) + '" data-bar="' + (bar ? 1 : 0) + '" data-sig="' + esc(r.sig) + '">' + r.html + '</div>';
+  }
+  function kitPaint() {
+    $$('.kit-slot[data-kit]').forEach(el => {
+      const o = S.orders.find(x => x.id === el.dataset.kit);
+      const r = o ? kitInner(o, el.dataset.bar === '1') : { sig: '', html: '' };
+      if (el.dataset.sig === r.sig) return;
+      el.dataset.sig = r.sig;
+      el.innerHTML = r.html;
+    });
+  }
+
   function cardHTML(o) {
     const n = normOrder(o);
     const meta = [
@@ -715,7 +783,7 @@
       '<div class="ocard-body">' +
       '<div class="ocard-top"><span class="no">№ ' + esc(pad(n.no)) + '</span>' + stPill(n.status) + '</div>' +
       '<h3>' + esc(n.name || 'Без имени') + '</h3>' +
-      '<div class="meta"><span>' + ic('calendar') + esc(fmtShort(n.date)) + '</span>' + meta + '</div>' +
+      '<div class="meta"><span>' + ic('calendar') + esc(fmtShort(n.date)) + '</span>' + meta + '</div>' + kitSlot(o, false) +
       '<div class="ocard-bottom"><div><div class="sum">' + esc(money(num(o.total) || totals(n.lines).sum)) + '</div>' +
       '<span class="by">' + (n.acceptedBy ? 'Принял: ' + esc(n.acceptedBy) : '&nbsp;') + '</span></div>' +
       '<div class="ocard-actions"><button type="button" class="icon-btn" data-act="print" title="Печать / PDF" aria-label="Печать">' + ic('printer') + '</button>' +
@@ -1003,7 +1071,7 @@
       '<button type="button" class="btn primary" id="vPrint">' + ic('printer') + '<span>Печать / PDF</span></button>' +
       '<button type="button" class="btn wide" id="vShare">' + ic('share') + '<span>Поделиться</span></button>' +
       '</div></div>' +
-      noTimeBar(n, o.id) +
+      noTimeBar(n, o.id) + kitSlot(o, true) +
       '<div class="paper-stage" id="vStage" title="Нажмите, чтобы увеличить"><button type="button" class="paper-zoom" id="vZoom" aria-label="Увеличить бланк">' + ic('zin') + '<span>Увеличить</span></button>' +
       '<div class="paper-fit"><div class="paper-scale">' + sheetHTML(n) + '</div></div></div>' +
       '<p class="hint">Нажмите на бланк, чтобы рассмотреть его крупно. Для PDF нажмите <b>«Печать / PDF»</b> и в окне печати выберите принтер <b>«Сохранить как PDF»</b>.</p>' +
@@ -2429,8 +2497,8 @@
     Store.watch('menu', d => { S.menu = d; refresh('menu'); maybeSeed(); });
     Store.watch('orders', d => { S.orders = d; refresh('orders'); scheduleCleanup(); scheduleSalesSync(); });
     Store.watch('sales', d => { S.sales = d; refresh('sales'); scheduleCleanup(); scheduleSalesSync(); });
-    Store.watch('meta', d => { S.meta = d; maybeSeed(); refreshAutoNote(); scheduleCleanup(); });
-    Store.onState(st => { onState(st); if (S.deferred) maybeFlushDeferred(); maybeSeed(); scheduleCleanup(); scheduleSalesSync(); if (S.view === 'sales' && S.salesDenied !== !!st.salesDenied) { S.salesDenied = !!st.salesDenied; renderSalesBody(); } });
+    Store.watch('meta', d => { S.meta = d; maybeSeed(); refreshAutoNote(); scheduleCleanup(); kitPaint(); });
+    Store.onState(st => { onState(st); if (S.deferred) maybeFlushDeferred(); maybeSeed(); scheduleCleanup(); scheduleSalesSync(); kitPaint(); if (S.view === 'sales' && S.salesDenied !== !!st.salesDenied) { S.salesDenied = !!st.salesDenied; renderSalesBody(); } });
 
     window.addEventListener('hashchange', onHash);
     /* веб-шрифты грузятся фоном и могут прийти позже — подгоняем бланки по факту */
@@ -2443,6 +2511,7 @@
     registerSW();
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkVersion(); scheduleCleanup(); } });
     setInterval(() => { scheduleCleanup(); }, 30 * 60 * 1000);
+    setInterval(kitPaint, 15000);   /* «отправляется…» → «пока не передан», если кухня долго не отвечает */
     window.addEventListener('resize', () => { clearTimeout(boot.t); boot.t = setTimeout(fitPapers, 80); });
     window.addEventListener('beforeunload', e => { if (S.view === 'editor' && S.dirty) { e.preventDefault(); e.returnValue = ''; } });
     document.addEventListener('keydown', e => {

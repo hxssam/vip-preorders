@@ -14,3 +14,6 @@ window.FIREBASE_CONFIG = {
   messagingSenderId: "364546424131",
   appId: "1:364546424131:web:5a6647e3aac8fc3240c3f6"
 };
+
+/* Приложение кухни (общая база Realtime Database): оттуда берётся адрес Worker, который мгновенно получает новые заказы. */
+window.KITCHEN_DB = "https://viprestobarfakaz-default-rtdb.firebaseio.com";

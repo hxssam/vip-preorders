@@ -43,6 +43,35 @@
   var fb = null;
   var unsubs = [];
 
+  /* ---------- мгновенная связь с приложением кухни ----------
+     После КАЖДОГО подтверждённого сервером сохранения/удаления заказа сайт «толкает» Worker кухни (/presync):
+     он сразу читает заказы, обновляет банкеты и заготовки в приложении кухни и отмечает, что банкет передан
+     (обычно 1–2 секунды). Адрес Worker берётся автоматически из базы кухни (access/w) — ничего вписывать не нужно.
+     Любая ошибка здесь молча игнорируется и никак не мешает работе сайта; минутный cron в Worker остаётся страховкой. */
+  var KDB = String(window.KITCHEN_DB || 'https://viprestobarfakaz-default-rtdb.firebaseio.com').replace(/\/+$/, '');
+  var kw = '', kwLoading = null, pokeAt = 0;
+  try { kw = localStorage.getItem('vip.kw') || ''; } catch (e) { kw = ''; }
+  function loadKw() {
+    if (kwLoading) return kwLoading;
+    kwLoading = fetch(KDB + '/access/w.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (w) {
+      if (typeof w === 'string' && /^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]{2,100}$/.test(w)) {
+        kw = w;
+        try { localStorage.setItem('vip.kw', w); } catch (e) { }
+      }
+    }).catch(function () { }).then(function () { kwLoading = null; });
+    return kwLoading;
+  }
+  function pokeKitchen() {
+    if (!CLOUD || SELF || state.online === false || state.role !== 'staff') return;
+    var send = function () {
+      if (!kw) return;
+      try { fetch(kw + '/presync', { method: 'POST', mode: 'no-cors', keepalive: true }).catch(function () { }); } catch (e) { }
+    };
+    pokeAt = Date.now();
+    if (kw) { send(); loadKw(); } else loadKw().then(send);
+    setTimeout(send, 2500);   /* второй толчок — на случай, если первый пришёл раньше, чем запись стала видна */
+  }
+
   function clean(o) { return JSON.parse(JSON.stringify(o)); }
 
   function emitState() {
@@ -123,7 +152,8 @@
       jobs.push(b.commit());
     }
     if (soft) return Promise.all(jobs).then(function () { return true; }, salesWriteFailed);
-    return Promise.all(jobs).catch(writeError);
+    var touchesOrders = ops.some(function (op) { return op.col === 'orders'; });
+    return Promise.all(jobs).then(function (r) { if (touchesOrders) pokeKitchen(); return r; }).catch(writeError);
   }
   function save(col, id, data) { return batch([{ col: col, id: id, data: data }]); }
   function remove(col, id) { return batch([{ col: col, id: id, del: true }]); }
@@ -252,7 +282,7 @@
     state.profile = r.profile || null;
     state.error = null;
     if (!r.offline) rememberRole(user.uid, r.role);
-    if (r.role === 'staff') startListeners(ALL);
+    if (r.role === 'staff') { startListeners(ALL); if (!r.offline) setTimeout(pokeKitchen, 2500); }
     else if (r.role === 'viewer') startListeners(VIEW_COLS, user.uid);
   }
   function lockOut(role) {
@@ -341,7 +371,7 @@
   }
 
   function init() {
-    window.addEventListener('online', function () { state.online = true; emitState(); if (SELF) selfOnline(); });
+    window.addEventListener('online', function () { state.online = true; emitState(); if (SELF) selfOnline(); else setTimeout(pokeKitchen, 1500); });
     window.addEventListener('offline', function () { state.online = false; emitState(); });
     if (!CLOUD) {
       COLS.forEach(function (c) { emit(c, lsRead(c)); });
